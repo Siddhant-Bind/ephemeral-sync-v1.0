@@ -99,7 +99,7 @@ function AppHome() {
     if (roomQuery.isError || !roomQuery.data) {
       return <RoomUnavailable pin={pin} dark={dark} onToggle={() => setDark(!dark)} onBack={returnHome} onRetry={() => roomQuery.refetch()} />;
     }
-    return <ActiveRoom initialRoom={roomQuery.data} dark={dark} onToggle={() => setDark(!dark)} onLeave={returnHome} onExpire={returnHomeAfterExpiry} onBurned={returnHomeAfterBurn} />;
+    return <ActiveRoom key={pin} initialRoom={roomQuery.data} dark={dark} onToggle={() => setDark(!dark)} onLeave={returnHome} onExpire={returnHomeAfterExpiry} onBurned={returnHomeAfterBurn} />;
   }
 
   return (
@@ -212,18 +212,37 @@ function ActiveRoom({ initialRoom, dark, onToggle, onLeave, onExpire, onBurned }
   const [qrData, setQrData] = useState('');
   const socketRef = useRef<ReturnType<typeof io> | null>(null);
   const textRef = useRef(text);
+  const loadedPinRef = useRef(initialRoom.pin);
   const editTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const expiryHandled = useRef(false);
   const burnRoom = useBurnRoom();
   const [uploadingCount, setUploadingCount] = useState(0);
 
+  const appendRoomFile = useCallback((newFile: RoomFile) => {
+    setFiles((current) => current.some((item) => item.id === newFile.id) ? current : [...current, newFile]);
+    queryClientForRoom.setQueryData<Room>(getGetRoomQueryKey(pin), (previous) => previous ? {
+      ...previous,
+      text: textRef.current,
+      files: previous.files.some((item) => item.id === newFile.id) ? previous.files : [...previous.files, newFile],
+    } : previous);
+  }, [pin, queryClientForRoom]);
+
   useEffect(() => {
     textRef.current = text;
   }, [text]);
 
   useEffect(() => {
+    // Only reset local editor state when switching to a different room PIN.
+    // Same-room cache updates (e.g. file uploads or background refetches) must not clobber live editor text.
+    if (loadedPinRef.current === initialRoom.pin) return;
+    loadedPinRef.current = initialRoom.pin;
+    if (editTimer.current) {
+      clearTimeout(editTimer.current);
+      editTimer.current = null;
+    }
     setText(initialRoom.text);
+    textRef.current = initialRoom.text;
     setFiles(initialRoom.files || []);
     setExpiresAt(initialRoom.expiresAt);
   }, [initialRoom]);
@@ -246,14 +265,20 @@ function ActiveRoom({ initialRoom, dark, onToggle, onLeave, onExpire, onBurned }
     };
     const handleState = (state: Room) => {
       if (state.pin !== pin) return;
-      setText(state.text || '');
-      textRef.current = state.text || '';
+      const hasPendingLocalEdit = editTimer.current !== null;
+      if (!hasPendingLocalEdit) {
+        setText(state.text || '');
+        textRef.current = state.text || '';
+      }
       setExpiresAt(state.expiresAt);
       setFiles(state.files || []);
-      queryClientForRoom.setQueryData(getGetRoomQueryKey(pin), state);
+      queryClientForRoom.setQueryData(
+        getGetRoomQueryKey(pin),
+        hasPendingLocalEdit ? { ...state, text: textRef.current } : state,
+      );
     };
     const handleFile = (payload: { file: RoomFile }) => {
-      if (payload?.file) setFiles((current) => current.some((file) => file.id === payload.file.id) ? current : [...current, payload.file]);
+      if (payload?.file) appendRoomFile(payload.file);
     };
     const handleText = (payload: { text: string }) => {
       if (typeof payload?.text !== 'string') return;
@@ -278,11 +303,14 @@ function ActiveRoom({ initialRoom, dark, onToggle, onLeave, onExpire, onBurned }
     socket.on('session-expired', handleExpired);
     if (socket.connected) join();
     return () => {
-      if (editTimer.current) clearTimeout(editTimer.current);
+      if (editTimer.current) {
+        clearTimeout(editTimer.current);
+        editTimer.current = null;
+      }
       socket.disconnect();
       socketRef.current = null;
     };
-  }, [pin, queryClientForRoom, onExpire, onBurned]);
+  }, [pin, queryClientForRoom, appendRoomFile, onExpire, onBurned]);
 
   useEffect(() => {
     const tick = () => {
@@ -302,7 +330,14 @@ function ActiveRoom({ initialRoom, dark, onToggle, onLeave, onExpire, onBurned }
     setText(value);
     textRef.current = value;
     if (editTimer.current) clearTimeout(editTimer.current);
-    editTimer.current = setTimeout(() => socketRef.current?.emit('text-update', { text: textRef.current }), 150);
+    editTimer.current = setTimeout(() => {
+      editTimer.current = null;
+      socketRef.current?.emit('text-update', { text: textRef.current });
+      queryClientForRoom.setQueryData<Room>(getGetRoomQueryKey(pin), (previous) => previous ? {
+        ...previous,
+        text: textRef.current,
+      } : previous);
+    }, 150);
   };
 
   const copyAll = async () => {
@@ -348,11 +383,7 @@ function ActiveRoom({ initialRoom, dark, onToggle, onLeave, onExpire, onBurned }
     for (const file of filesToUpload) {
       try {
         const newFile = await uploadRoomFile(pin, { file });
-        setFiles((current) => current.some((item) => item.id === newFile.id) ? current : [...current, newFile]);
-        queryClientForRoom.setQueryData<Room>(getGetRoomQueryKey(pin), (previous) => previous ? {
-          ...previous,
-          files: previous.files.some((item) => item.id === newFile.id) ? previous.files : [...previous.files, newFile],
-        } : previous);
+        appendRoomFile(newFile);
       } catch (err: unknown) {
         const errorObj = err as { data?: { error?: string }; message?: string };
         const msg = errorObj?.data?.error || errorObj?.message || `Couldn't upload ${file.name}. Try again.`;
